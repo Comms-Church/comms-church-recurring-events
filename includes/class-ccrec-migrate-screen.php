@@ -44,33 +44,45 @@ class CCREC_Migrate_Screen {
         $id      = isset( $_POST['event_id'] ) ? (int) $_POST['event_id'] : 0;
         $detach  = ! empty( $_POST['detach'] );
         $msg     = '';
+        $ok      = true;
 
         if ( 'migrate_one' === $action && $id ) {
             $r   = CCREC_ECP_Migrator::migrate( $id, $detach );
+            $ok  = $r['ok'];
             $msg = $r['ok']
                 ? sprintf( __( 'Migrated "%1$s" — %2$d dates created.', 'comms-church-recurring-events' ), get_the_title( $id ), $r['created'] )
                 : sprintf( __( 'Could not migrate "%1$s": %2$s', 'comms-church-recurring-events' ), get_the_title( $id ), $r['note'] );
 
         } elseif ( 'migrate_all' === $action ) {
-            $done = 0; $dates = 0; $skipped = 0;
+            $done = 0; $dates = 0; $skipped = 0; $failed = array();
             foreach ( CCREC_ECP_Migrator::preview() as $row ) {
                 if ( 'ready' !== $row['status'] ) { $skipped++; continue; }
                 $r = CCREC_ECP_Migrator::migrate( $row['id'], $detach );
                 if ( $r['ok'] ) { $done++; $dates += $r['created']; }
+                else            { $failed[] = $row['title'] . ': ' . $r['note']; }
             }
             $msg = sprintf(
                 __( 'Migrated %1$d events (%2$d dates created). %3$d left alone.', 'comms-church-recurring-events' ),
                 $done, $dates, $skipped
             );
+            if ( $failed ) {
+                $ok   = false;
+                $msg .= ' ' . sprintf(
+                    /* translators: %s: list of events, each with a reason */
+                    __( 'Could not migrate: %s', 'comms-church-recurring-events' ),
+                    implode( ' ', $failed )
+                );
+            }
 
         } elseif ( 'rollback' === $action && $id ) {
-            $msg = CCREC_ECP_Migrator::rollback( $id )
-                ? sprintf( __( 'Rolled back "%s" — generated dates removed and the Pro rule restored.', 'comms-church-recurring-events' ), get_the_title( $id ) )
-                : __( 'Nothing to roll back for that event.', 'comms-church-recurring-events' );
+            $ok  = CCREC_ECP_Migrator::rollback( $id );
+            $msg = $ok
+                ? sprintf( __( 'Rolled back "%s" — the Pro rule is restored and upcoming generated dates are in the Trash.', 'comms-church-recurring-events' ), get_the_title( $id ) )
+                : __( 'Nothing was rolled back. Events Calendar Pro has to be active, and the event has to have been migrated.', 'comms-church-recurring-events' );
         }
 
         wp_safe_redirect( add_query_arg(
-            array( 'post_type' => 'tribe_events', 'page' => self::SLUG, 'ccrec_msg' => rawurlencode( $msg ) ),
+            array( 'post_type' => 'tribe_events', 'page' => self::SLUG, 'ccrec_msg' => rawurlencode( $msg ), 'ccrec_ok' => $ok ? 1 : 0 ),
             admin_url( 'edit.php' )
         ) );
         exit;
@@ -85,13 +97,13 @@ class CCREC_Migrate_Screen {
         $ready     = array_filter( $rows, function ( $r ) { return 'ready' === $r['status']; } );
         $blocked   = array_filter( $rows, function ( $r ) { return 'unsupported' === $r['status']; } );
         $migrated  = array_filter( $rows, function ( $r ) { return 'already migrated' === $r['status']; } );
-        $pro_on    = class_exists( 'Tribe__Events__Pro__Main' ) || defined( 'EVENTS_CALENDAR_PRO_FILE' );
+        $pro_on    = CCREC_ECP_Migrator::pro_active();
         ?>
         <div class="wrap ccrec-migrate">
             <h1><?php esc_html_e( 'Migrate from Events Calendar Pro', 'comms-church-recurring-events' ); ?></h1>
 
             <?php if ( ! empty( $_GET['ccrec_msg'] ) ) : ?>
-                <div class="notice notice-success is-dismissible"><p>
+                <div class="notice <?php echo empty( $_GET['ccrec_ok'] ) ? 'notice-error' : 'notice-success'; ?> is-dismissible"><p>
                     <?php echo esc_html( rawurldecode( wp_unslash( $_GET['ccrec_msg'] ) ) ); ?>
                 </p></div>
             <?php endif; ?>
@@ -183,7 +195,7 @@ class CCREC_Migrate_Screen {
                         <td>
                             <?php if ( 'ready' === $row['status'] ) : ?>
                                 <?php $this->button( 'migrate_one', $row['id'], __( 'Migrate', 'comms-church-recurring-events' ), 'button-primary' ); ?>
-                            <?php elseif ( 'already migrated' === $row['status'] ) : ?>
+                            <?php elseif ( 'already migrated' === $row['status'] && $pro_on ) : ?>
                                 <?php $this->button( 'rollback', $row['id'], __( 'Roll back', 'comms-church-recurring-events' ), 'button-link-delete' ); ?>
                             <?php endif; ?>
                         </td>
@@ -234,7 +246,7 @@ class CCREC_Migrate_Screen {
         ?>
         <form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" class="ccrec-inline-form"
             <?php if ( 'rollback' === $action ) : ?>
-              onsubmit="return confirm('<?php echo esc_js( __( 'Roll back this event? The dates the migration generated will be deleted.', 'comms-church-recurring-events' ) ); ?>');"
+              onsubmit="return confirm('<?php echo esc_js( __( 'Roll back this event? Its upcoming dates will move to the Trash, including any you edited. Past dates stay, and Pro will show its own copies of them too.', 'comms-church-recurring-events' ) ); ?>');"
             <?php endif; ?>>
             <?php wp_nonce_field( 'ccrec_migrate' ); ?>
             <input type="hidden" name="action" value="ccrec_migrate">

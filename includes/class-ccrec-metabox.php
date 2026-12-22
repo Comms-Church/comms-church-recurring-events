@@ -49,12 +49,13 @@ class CCREC_Metabox {
             'ends'         => isset( $_POST['ends'] ) ? sanitize_text_field( wp_unslash( $_POST['ends'] ) ) : 'count',
             'until'        => isset( $_POST['until'] ) ? sanitize_text_field( wp_unslash( $_POST['until'] ) ) : '',
             'count'        => isset( $_POST['count'] ) ? (int) $_POST['count'] : 12,
+            'skip'         => isset( $_POST['skip'] ) ? array_map( 'sanitize_text_field', (array) wp_unslash( $_POST['skip'] ) ) : array(),
         ) );
         $start = get_post_meta( $post_id, '_EventStartDate', true );
         if ( ! $start || ! $rule->is_active() ) wp_send_json_success( array( 'dates' => array(), 'total' => 0 ) );
 
-        $tz    = get_post_meta( $post_id, '_EventTimezone', true ) ?: wp_timezone_string();
-        $dates = CCREC_Expander::expand( $rule, $start, $tz );
+        $tz    = CCREC_Generator::timezone_of( $post_id );
+        $dates = CCREC_Expander::expand( $rule, $start, $tz, CCREC_Generator::now( $tz ) );
         $out   = array();
         foreach ( array_slice( $dates, 0, 5 ) as $d ) {
             $out[] = date_i18n( 'D, M j, Y — g:ia', strtotime( $d ) );
@@ -173,7 +174,16 @@ class CCREC_Metabox {
                 <select name="ccrec_ends" id="ccrec_ends" class="ccrec-full">
                     <option value="count" <?php selected( $rule->ends, 'count' ); ?>><?php esc_html_e( 'After a number of times', 'comms-church-recurring-events' ); ?></option>
                     <option value="until" <?php selected( $rule->ends, 'until' ); ?>><?php esc_html_e( 'On a date', 'comms-church-recurring-events' ); ?></option>
+                    <option value="never" <?php selected( $rule->ends, 'never' ); ?>><?php esc_html_e( 'No end date', 'comms-church-recurring-events' ); ?></option>
                 </select>
+            </p>
+
+            <p class="ccrec-ends-never description" style="<?php echo 'never' === $rule->ends ? '' : 'display:none'; ?>">
+                <?php printf(
+                    /* translators: 1: number of years, 2: number of dates */
+                    esc_html__( 'Dates are created up to %1$d years ahead, %2$d at most. Update this event now and then to add more.', 'comms-church-recurring-events' ),
+                    (int) CCREC_Rule::MAX_YEARS_AHEAD, (int) CCREC_Rule::MAX_OCCURRENCES
+                ); ?>
             </p>
 
             <p class="ccrec-ends-count" style="<?php echo 'count' === $rule->ends ? '' : 'display:none'; ?>">
@@ -189,6 +199,21 @@ class CCREC_Metabox {
                 <input type="date" name="ccrec_until" id="ccrec_until" value="<?php echo esc_attr( $rule->until ); ?>"
                        min="<?php echo esc_attr( substr( (string) get_post_meta( $post->ID, '_EventStartDate', true ), 0, 10 ) ); ?>">
             </p>
+
+            <?php
+            $today   = substr( CCREC_Generator::now( CCREC_Generator::timezone_of( $post->ID ) ), 0, 10 );
+            $skipped = array_filter( $rule->skip, function ( $d ) use ( $today ) { return $d >= $today; } );
+            sort( $skipped );
+            if ( $skipped ) : ?>
+                <fieldset class="ccrec-skip">
+                    <legend><strong><?php esc_html_e( 'Skipped dates', 'comms-church-recurring-events' ); ?></strong></legend>
+                    <?php foreach ( $skipped as $d ) : ?>
+                        <label class="ccrec-block"><input type="checkbox" name="ccrec_skip[]" value="<?php echo esc_attr( $d ); ?>" checked>
+                            <?php echo esc_html( date_i18n( 'D, M j, Y', strtotime( $d ) ) ); ?></label>
+                    <?php endforeach; ?>
+                    <p class="description"><?php esc_html_e( 'Untick a date to put it back on the calendar.', 'comms-church-recurring-events' ); ?></p>
+                </fieldset>
+            <?php endif; ?>
 
             <?php if ( $children ) : ?>
                 <p class="description ccrec-generated">
@@ -219,7 +244,8 @@ class CCREC_Metabox {
                 mo   = box.querySelector( '.ccrec-monthly' ),
                 unit = box.querySelector( '.ccrec-unit' ),
                 cnt  = box.querySelector( '.ccrec-ends-count' ),
-                unt  = box.querySelector( '.ccrec-ends-until' );
+                unt  = box.querySelector( '.ccrec-ends-until' ),
+                nev  = box.querySelector( '.ccrec-ends-never' );
             var summaryEl = box.querySelector( '.ccrec-summary' ),
                 warn      = box.querySelector( '.ccrec-change-warning' ),
                 t         = JSON.parse( summaryEl.getAttribute( 'data-i18n' ) || '{}' ),
@@ -266,6 +292,7 @@ class CCREC_Metabox {
                 if ( unit ) unit.textContent = units[ f ] || '';
                 cnt.style.display = ends.value === 'count' ? '' : 'none';
                 unt.style.display = ends.value === 'until' ? '' : 'none';
+                nev.style.display = ends.value === 'never' ? '' : 'none';
                 if ( summaryEl ) summaryEl.textContent = summary();
             }
             // Next-dates preview from the server's own expander (debounced; stale
@@ -290,6 +317,7 @@ class CCREC_Metabox {
                     var mode = box.querySelector( '[name="ccrec_monthly_mode"]:checked' );
                     if ( mode ) fd.append( 'monthly_mode', mode.value );
                     [].forEach.call( box.querySelectorAll( '[name="ccrec_weekdays[]"]:checked' ), function ( c ) { fd.append( 'weekdays[]', c.value ); } );
+                    [].forEach.call( box.querySelectorAll( '[name="ccrec_skip[]"]:checked' ), function ( c ) { fd.append( 'skip[]', c.value ); } );
                     fetch( window.ajaxurl, { method: 'POST', body: fd, credentials: 'same-origin' } )
                         .then( function ( r ) { return r.json(); } )
                         .then( function ( res ) {
@@ -361,6 +389,7 @@ class CCREC_Metabox {
             'ends'         => isset( $_POST['ccrec_ends'] ) ? sanitize_text_field( wp_unslash( $_POST['ccrec_ends'] ) ) : 'count',
             'until'        => isset( $_POST['ccrec_until'] ) ? sanitize_text_field( wp_unslash( $_POST['ccrec_until'] ) ) : '',
             'count'        => isset( $_POST['ccrec_count'] ) ? (int) $_POST['ccrec_count'] : 12,
+            'skip'         => isset( $_POST['ccrec_skip'] ) ? array_map( 'sanitize_text_field', (array) wp_unslash( $_POST['ccrec_skip'] ) ) : array(),
         ) );
 
         $rule->save_to( $post_id );

@@ -4,12 +4,22 @@
     {
       "step": "writeFile",
       "path": "/wordpress/wp-content/mu-plugins/smoke-tec-onboarding-off.php",
-      "data": "<?php\n// Smoke-suite fixture: keep TEC's first-run onboarding out of wp-admin.\n// Options written by the blueprint don't survive TEC's own first bootstrap on\n// Playground, so the Guided Setup redirect / wizard modal would hijack whichever\n// TEC admin screen a test happens to load first. Filters hold on every request.\nadd_filter( 'tribe_get_option_tec_onboarding_wizard_visited_guided_setup', '__return_true' );\nadd_filter( 'tribe_get_option_tec_events_onboarding_page_dismissed', '__return_true' );\nadd_filter( 'pre_option_tec_onboarding_wizard_data', function () { return [ 'finished' => true ]; } );\n"
+      "data": "<?php\n// Smoke-suite fixture: keep TEC's first-run onboarding out of wp-admin.\n// Options written by the blueprint don't survive TEC's own first bootstrap on\n// Playground, so the Guided Setup redirect / wizard modal would hijack whichever\n// TEC admin screen a test happens to load first. Filters hold on every request.\nadd_filter( 'tribe_get_option_tec_onboarding_wizard_visited_guided_setup', '__return_true' );\nadd_filter( 'tribe_get_option_tec_events_onboarding_page_dismissed', '__return_true' );\nadd_filter( 'pre_option_tec_onboarding_wizard_data', function () { return [ 'finished' => true ]; } );\n// Its usage-data popup covers the buttons on every events screen until someone answers it.\nadd_filter( 'tec_common_telemetry_show_optin_modal', '__return_false' );\n"
+    },
+    {
+      "step": "writeFile",
+      "path": "/wordpress/wp-content/mu-plugins/smoke-door.php",
+      "data": "<?php\n// Smoke-suite fixture: a door for the tests to set up what the admin screens can't, such as\n// an event Events Calendar Pro left behind. Admin only, and only in this throwaway site.\nadd_action( 'wp_ajax_smoke', function () {\n    $in = json_decode( wp_unslash( $_POST['q'] ), true );\n    $id = (int) ( $in['id'] ?? 0 );\n    if ( 'pro' === $in['do'] ) { update_option( 'smoke_pro', $in['on'] ); wp_send_json_success(); }\n    if ( 'make' === $in['do'] ) {\n        $id = tribe_events()->set_args( [ 'title' => $in['title'], 'content' => $in['title'] . ' body', 'status' => 'publish', 'start_date' => $in['start'], 'end_date' => date( 'Y-m-d H:i:s', strtotime( $in['start'] ) + 3600 ), 'timezone' => 'America/New_York' ] )->create()->ID;\n        foreach ( $in['meta'] ?? [] as $k => $v ) update_post_meta( $id, $k, $v );\n        if ( ! empty( $in['sync'] ) ) CCREC_Generator::sync( $id, CCREC_Rule::for_post( $id ) );\n    }\n    if ( 'post' === $in['do'] ) { wp_update_post( [ 'ID' => $id ] + $in['set'] ); }\n    if ( 'trash' === $in['do'] ) { wp_trash_post( $id ); }\n    if ( 'untrash' === $in['do'] ) { wp_untrash_post( $id ); }\n    if ( 'fail' === $in['do'] ) { update_option( 'smoke_fail', $in['after'] ); }\n    if ( 'upgrade' === $in['do'] ) { global $wpdb; $wpdb->update( $wpdb->posts, [ 'post_password' => 'pw' ], [ 'ID' => $id ] ); clean_post_cache( $id ); delete_option( 'ccrec_data_version' ); CCREC_Generator::upgrade(); }\n    global $wpdb;\n    $kids = $wpdb->get_results( $wpdb->prepare( \"SELECT p.ID id, p.post_status status, p.post_password password, d.meta_value date FROM $wpdb->posts p JOIN $wpdb->postmeta m ON m.post_id = p.ID AND m.meta_key = '_ccrec_parent' AND m.meta_value = %d JOIN $wpdb->postmeta d ON d.post_id = p.ID AND d.meta_key = '_ccrec_date' ORDER BY d.meta_value\", $id ), ARRAY_A );\n    foreach ( $kids as &$k ) { $k['hide'] = get_post_meta( $k['id'], '_EventHideFromUpcoming', true ); $k['url'] = get_permalink( $k['id'] ); }\n    wp_send_json_success( [ 'id' => $id, 'kids' => $kids, 'pro_rule' => get_post_meta( $id, '_EventRecurrence', true ), 'rule' => get_post_meta( $id, '_ccrec_rule', true ) ] );\n} );\nif ( get_option( 'smoke_pro' ) ) define( 'EVENTS_CALENDAR_PRO_FILE', __FILE__ );\n// Stand in for a host that gives out part-way: refuse new events after this many.\nadd_filter( 'wp_insert_post_empty_content', function ( $empty, $post ) {\n    $left = get_option( 'smoke_fail' );\n    if ( false === $left || 'tribe_events' !== $post['post_type'] || ! empty( $post['ID'] ) ) return $empty;\n    if ( (int) $left <= 0 ) return true;\n    update_option( 'smoke_fail', $left - 1 );\n    return $empty;\n}, 10, 2 );\n"
     },
     {
       "step": "installPlugin",
-      "pluginData": { "resource": "wordpress.org/plugins", "slug": "the-events-calendar" },
-      "options": { "activate": true }
+      "pluginData": {
+        "resource": "wordpress.org/plugins",
+        "slug": "the-events-calendar"
+      },
+      "options": {
+        "activate": true
+      }
     },
     {
       "step": "runPHP",

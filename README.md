@@ -51,7 +51,9 @@ a repeat pattern behaves like a normal event everywhere else in WordPress.
 | Monthly — same date | the 15th of each month |
 | Monthly — same weekday | 2nd Tuesday; tracks "last" correctly when seeded on the last one |
 
-Ends after a number of times, or on a date. Specific dates can be skipped.
+Ends after a number of times, on a date, or never. "No end date" creates dates up to 3 years ahead;
+updating the event later adds more. A date staff move to the Trash stays off the calendar: it's
+listed under **Skipped dates** on the original event, where unticking it brings it back.
 
 Deliberately narrower than iCal RRULE: churches repeat things weekly, monthly-by-weekday,
 monthly-by-date, and occasionally daily. Supporting the full RFC 5545 grammar would add
@@ -69,9 +71,12 @@ and is never what anyone meant.
 
 ## Safety
 
-- Hard cap of **200** generated occurrences and **3 years** ahead, whatever the rule says.
+- Hard cap of **200** upcoming occurrences and **3 years** ahead of today, whatever the rule says.
 - **Past dates are never touched.** Changing "every Tuesday" to "every Wednesday" in March
   doesn't rewrite or delete January's events — history is record, not state.
+- **Dates are as private as the original.** Status, password and "hide from event listings" carry
+  over, and later changes follow. A date staff changed on its own keeps its setting. Going private
+  or adding a password reaches past dates too, since they carry the same text.
 - Sync is **idempotent**: re-running creates and deletes nothing.
 - Deleting or trashing the parent takes its generated dates with it — no orphans.
 - Generated dates carry the parent's categories, tags, venue, organiser, cost, and
@@ -86,10 +91,12 @@ says, and — expandable per event — the exact dates that would be created. No
 written until you click.
 
 - **Refuses rather than approximates.** Yearly repeats, monthly-by-nth-weekday
-  ("3rd Tuesday"), and stacked multi-rule events are marked *needs attention* and left
-  untouched. A quietly wrong calendar is worse than one that still needs Pro.
-- **Reversible.** The original Pro rule is kept on the event, and migrated events stay
-  listed with a **Roll back** button that removes the generated dates and restores it.
+  ("3rd Tuesday"), stacked multi-rule events, skips by pattern, and rules with their own time
+  or length are marked *needs attention* and left untouched. A quietly wrong calendar is worse than one that still needs Pro.
+- **All or nothing.** The Pro rule is removed only once every promised date exists. An event with
+  no upcoming dates isn't migrated.
+- **Reversible while Pro is active.** The original Pro rule is kept on the event, and **Roll back**
+  restores it and moves the upcoming generated dates to the Trash. Past dates stay.
 - **Past dates are never created.**
 - Migrating detaches the Pro rule so both systems aren't managing the same event.
 

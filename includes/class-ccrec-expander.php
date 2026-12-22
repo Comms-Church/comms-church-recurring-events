@@ -45,137 +45,111 @@ class CCREC_Expander {
      * @param CCREC_Rule $rule
      * @param string     $seed_start 'Y-m-d H:i:s' — the first occurrence (the event itself)
      * @param string     $timezone   e.g. 'America/New_York'
+     * @param string     $from       'Y-m-d H:i:s' in that timezone, usually now. Earlier dates are
+     *                               left out, and don't use up the limits on how much we generate.
      * @return string[]  'Y-m-d H:i:s' start datetimes, EXCLUDING the seed, in order
      */
-    public static function expand( CCREC_Rule $rule, $seed_start, $timezone = null ) {
+    public static function expand( CCREC_Rule $rule, $seed_start, $timezone = null, $from = null ) {
         if ( ! $rule->is_active() ) return array();
 
+        $until = null;
         try {
-            $tz   = self::timezone( $timezone );
-            $seed = new DateTimeImmutable( $seed_start, $tz );
+            $tz    = self::timezone( $timezone );
+            $seed  = new DateTimeImmutable( $seed_start, $tz );
+            $start = $from ? max( $seed, new DateTimeImmutable( $from, $tz ) ) : $seed;
+            if ( 'until' === $rule->ends && $rule->until ) {
+                $until = new DateTimeImmutable( $rule->until . ' 23:59:59', $tz );   // the whole end day
+            }
         } catch ( Exception $e ) {
             return array();
         }
 
-        $horizon = $seed->modify( '+' . CCREC_Rule::MAX_YEARS_AHEAD . ' years' );
-        $until   = null;
-        if ( 'until' === $rule->ends && $rule->until ) {
-            try {
-                // Inclusive of the whole end day.
-                $until = new DateTimeImmutable( $rule->until . ' 23:59:59', $tz );
-            } catch ( Exception $e ) {
-                $until = null;
-            }
-        }
+        /* Measured from today, not from the seed: a service that has met weekly for four
+           years still has next Sunday ahead of it. */
+        $horizon = $start->modify( '+' . CCREC_Rule::MAX_YEARS_AHEAD . ' years' );
+        $out     = array();
+        $nth     = 0;
 
-        $wanted = 'count' === $rule->ends ? $rule->count : CCREC_Rule::MAX_OCCURRENCES;
-        $wanted = min( $wanted, CCREC_Rule::MAX_OCCURRENCES );
+        foreach ( self::candidates( $rule, $seed ) as $d ) {
+            if ( $d > $horizon || ( $until && $d > $until ) ) break;
+            if ( $d <= $seed ) continue;
 
-        $dates = self::candidates( $rule, $seed, $horizon, $until, $wanted );
+            // "N times" counts from the event itself, so past and skipped dates use up their
+            // turn: cancelling one date must not add another at the end.
+            if ( 'count' === $rule->ends && ++$nth > $rule->count ) break;
+            if ( $d < $start || in_array( $d->format( 'Y-m-d' ), $rule->skip, true ) ) continue;
 
-        // Drop the seed itself and any explicitly skipped days.
-        $seed_key = $seed->format( 'Y-m-d H:i:s' );
-        $out      = array();
-        foreach ( $dates as $d ) {
-            $key = $d->format( 'Y-m-d H:i:s' );
-            if ( $key === $seed_key ) continue;
-            if ( in_array( $d->format( 'Y-m-d' ), $rule->skip, true ) ) continue;
-            $out[] = $key;
-            if ( count( $out ) >= $wanted ) break;
+            $out[] = $d->format( 'Y-m-d H:i:s' );
+            if ( count( $out ) >= CCREC_Rule::MAX_OCCURRENCES ) break;
         }
 
         return $out;
     }
 
     /**
-     * Generate candidate datetimes (may include the seed; caller filters).
+     * Every date of the pattern in order, without end: the caller decides where to stop.
+     * May include dates at or before the seed.
      *
-     * @return DateTimeImmutable[]
+     * @return iterable<DateTimeImmutable>
      */
-    private static function candidates( CCREC_Rule $rule, DateTimeImmutable $seed, DateTimeImmutable $horizon, $until, $wanted ) {
+    private static function candidates( CCREC_Rule $rule, DateTimeImmutable $seed ) {
         switch ( $rule->freq ) {
-            case 'daily':   return self::daily( $rule, $seed, $horizon, $until, $wanted );
-            case 'weekly':  return self::weekly( $rule, $seed, $horizon, $until, $wanted );
-            case 'monthly': return self::monthly( $rule, $seed, $horizon, $until, $wanted );
+            case 'daily':   return self::daily( $rule, $seed );
+            case 'weekly':  return self::weekly( $rule, $seed );
+            case 'monthly': return self::monthly( $rule, $seed );
         }
         return array();
     }
 
-    private static function daily( $rule, $seed, $horizon, $until, $wanted ) {
-        $out = array();
-        $cur = $seed;
-        // +1 because the seed occupies a slot the caller will discard.
-        for ( $i = 0; $i <= $wanted + 1; $i++ ) {
-            if ( $cur > $horizon ) break;
-            if ( $until && $cur > $until ) break;
-            $out[] = $cur;
-            $cur = $cur->modify( '+' . $rule->interval . ' days' );
-        }
-        return $out;
+    private static function at_seed_time( DateTimeImmutable $day, DateTimeImmutable $seed ) {
+        return $day->setTime( (int) $seed->format( 'H' ), (int) $seed->format( 'i' ), (int) $seed->format( 's' ) );
     }
 
-    private static function weekly( $rule, $seed, $horizon, $until, $wanted ) {
-        $out = array();
+    private static function daily( $rule, $seed ) {
+        for ( $i = 0; ; $i += $rule->interval ) {
+            yield $seed->modify( '+' . $i . ' days' );
+        }
+    }
 
+    private static function weekly( $rule, $seed ) {
         // No weekday chosen means "the day the event is already on".
         $days = $rule->weekdays ?: array( (int) $seed->format( 'w' ) );
 
         // Walk week by week from the start of the seed's week, emitting each chosen
         // weekday at the seed's time-of-day.
         $week_start = $seed->modify( '-' . (int) $seed->format( 'w' ) . ' days' );
-        $guard      = 0;
-
-        while ( count( $out ) <= $wanted + 1 && $guard++ < 500 ) {
+        while ( true ) {
             foreach ( $days as $d ) {
-                $candidate = $week_start->modify( '+' . (int) $d . ' days' )
-                                        ->setTime( (int) $seed->format( 'H' ), (int) $seed->format( 'i' ), (int) $seed->format( 's' ) );
-
-                if ( $candidate < $seed ) continue;      // never generate before the event
-                if ( $candidate > $horizon ) return $out;
-                if ( $until && $candidate > $until ) return $out;
-
-                $out[] = $candidate;
-                if ( count( $out ) > $wanted + 1 ) return $out;
+                yield self::at_seed_time( $week_start->modify( '+' . (int) $d . ' days' ), $seed );
             }
             $week_start = $week_start->modify( '+' . $rule->interval . ' weeks' );
         }
-
-        return $out;
     }
 
-    private static function monthly( $rule, $seed, $horizon, $until, $wanted ) {
-        $out       = array();
-        $day       = (int) $seed->format( 'j' );   // date mode: 1-31
-        $weekday   = (int) $seed->format( 'w' );   // weekday mode: 0-6
-        $nth       = (int) ceil( $day / 7 );       // weekday mode: 1st..5th of the month
-        $is_last   = $day + 7 > (int) $seed->format( 't' ); // seeded on the last such weekday
-        $guard     = 0;
-        $cursor    = $seed->modify( 'first day of this month' );
+    private static function monthly( $rule, $seed ) {
+        $day     = (int) $seed->format( 'j' );   // date mode: 1-31
+        $weekday = (int) $seed->format( 'w' );   // weekday mode: 0-6
+        $nth     = (int) ceil( $day / 7 );       // weekday mode: 1st..5th of the month
+        $is_last = $day + 7 > (int) $seed->format( 't' ); // seeded on the last such weekday
+        $cursor  = $seed->modify( 'first day of this month' );
 
-        while ( count( $out ) <= $wanted + 1 && $guard++ < 200 ) {
-            $candidate = null;
-
-            if ( 'date' === $rule->monthly_mode ) {
-                // Skip months without this date rather than rolling into the next one.
-                if ( $day <= (int) $cursor->format( 't' ) ) {
-                    $candidate = $cursor->setDate( (int) $cursor->format( 'Y' ), (int) $cursor->format( 'n' ), $day )
-                                        ->setTime( (int) $seed->format( 'H' ), (int) $seed->format( 'i' ), (int) $seed->format( 's' ) );
-                }
-            } else {
+        /* Some patterns never come round again (the 30th, every 12 months from February),
+           so the caller's stopping date may never arrive. Eight barren years is enough. */
+        for ( $empty = 0; $empty < 96; $empty++ ) {
+            if ( 'date' !== $rule->monthly_mode ) {
                 $candidate = self::nth_weekday_of_month( $cursor, $weekday, $nth, $is_last, $seed );
+            } else {
+                // Skip months without this date rather than rolling into the next one.
+                $candidate = $day <= (int) $cursor->format( 't' )
+                    ? self::at_seed_time( $cursor->setDate( (int) $cursor->format( 'Y' ), (int) $cursor->format( 'n' ), $day ), $seed )
+                    : null;
             }
-
             if ( $candidate ) {
-                if ( $until && $candidate > $until ) break;
-                if ( $candidate > $horizon ) break;
-                if ( $candidate >= $seed ) $out[] = $candidate;
+                $empty = -1;
+                yield $candidate;
             }
-
             $cursor = $cursor->modify( '+' . $rule->interval . ' months' );
-            if ( $cursor > $horizon ) break;
         }
-
-        return $out;
     }
 
     /**

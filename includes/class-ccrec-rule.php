@@ -15,7 +15,7 @@ class CCREC_Rule {
     /** Hard ceiling on generated occurrences — a runaway rule must not fill the DB. */
     const MAX_OCCURRENCES = 200;
 
-    /** How far ahead we will ever generate, regardless of the rule. */
+    /** How far ahead of today we will ever generate, regardless of the rule. */
     const MAX_YEARS_AHEAD = 3;
 
     public $freq;      // daily | weekly | monthly | none
@@ -25,7 +25,7 @@ class CCREC_Rule {
     public $ends;      // 'never' | 'until' | 'count'
     public $until;     // Y-m-d
     public $count;     // int
-    public $skip;      // array of Y-m-d to omit
+    public $skip;      // array of Y-m-d to omit: carried over from Pro, or removed by staff
 
     public function __construct( array $args = array() ) {
         $args = array_merge( array(

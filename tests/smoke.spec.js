@@ -167,3 +167,228 @@ test.describe('Admin', () => {
     expect(body).toContain('Recurring Events');
   });
 });
+
+// Set up and inspect events through mu-plugins/smoke-door.php (tests/blueprint.json).
+async function door(page, q) {
+  const res = await page.request.post('/wp-admin/admin-ajax.php', { form: { action: 'smoke', q: JSON.stringify(q) } });
+  expect(res.ok()).toBeTruthy();
+  return (await res.json()).data;
+}
+
+const DAY = 864e5;
+const day = (offset) => new Date(Date.now() + offset * DAY).toISOString().slice(0, 10);
+const weekly = (end) => ({ rules: [{ type: 'Every Week', ...end }] });
+const live = (ev) => ev.kids.filter((k) => k.status !== 'trash');
+
+test.describe('Who can see the dates of a hidden event', () => {
+  const rule = { freq: 'weekly', ends: 'count', count: 3 };
+
+  async function repeating(page, extra = {}) {
+    return door(page, { do: 'make', title: `Hidden ${Date.now()}`, start: `${day(-10)} 18:00:00`, meta: { _ccrec_rule: rule, ...extra }, sync: true });
+  }
+
+  test('a password covers every date, and visitors cannot read them', async ({ page, browser }) => {
+    let ev = await repeating(page);
+    expect(ev.kids.length).toBeGreaterThan(0);
+    ev = await door(page, { do: 'post', id: ev.id, set: { post_password: 'secret', post_content: 'For elders only' } });
+    expect(ev.kids.every((k) => k.password === 'secret')).toBeTruthy();
+
+    const visitor = await browser.newContext({ storageState: undefined });
+    const tab = await visitor.newPage();
+    await tab.goto(ev.kids[0].url);
+    await expect(tab.locator('body')).not.toContainText('Hidden');
+    await visitor.close();
+
+    // Taking the password off opens them again.
+    ev = await door(page, { do: 'post', id: ev.id, set: { post_password: '' } });
+    expect(ev.kids.every((k) => k.password === '')).toBeTruthy();
+  });
+
+  test('new dates of a protected, hidden or scheduled event start out that way', async ({ page }) => {
+    let ev = await door(page, { do: 'make', title: 'Protected', start: `${day(3)} 18:00:00`, meta: { _EventHideFromUpcoming: 'yes' } });
+    ev = await door(page, { do: 'post', id: ev.id, set: { post_password: 'secret', meta_input: { _ccrec_rule: rule } } });
+    expect(ev.kids).toHaveLength(3);
+    for (const k of ev.kids) expect(k).toMatchObject({ status: 'publish', password: 'secret', hide: 'yes' });
+
+    ev = await door(page, { do: 'make', title: 'Scheduled', start: `${day(3)} 18:00:00` });
+    const later = `${day(2)} 09:00:00`;
+    ev = await door(page, { do: 'post', id: ev.id, set: { post_status: 'future', post_date: later, post_date_gmt: later, edit_date: true, meta_input: { _ccrec_rule: rule } } });
+    expect(ev.kids.map((k) => k.status)).toEqual(['draft', 'draft', 'draft']);
+    ev = await door(page, { do: 'post', id: ev.id, set: { post_status: 'publish', post_date: `${day(-1)} 09:00:00`, post_date_gmt: `${day(-1)} 09:00:00`, edit_date: true } });
+    expect(ev.kids.map((k) => k.status)).toEqual(['publish', 'publish', 'publish']);
+  });
+
+  test('private reaches every date, but leaves one staff unpublished alone', async ({ page }) => {
+    let ev = await repeating(page);
+    const own = ev.kids.at(-1).id;
+    await door(page, { do: 'post', id: own, set: { post_status: 'draft' } });
+    ev = await door(page, { do: 'post', id: ev.id, set: { post_status: 'private' } });
+    for (const k of ev.kids) expect(k.status).toBe(k.id === own ? 'draft' : 'private');
+    ev = await door(page, { do: 'post', id: ev.id, set: { post_status: 'publish' } });
+    for (const k of ev.kids) expect(k.status).toBe(k.id === own ? 'draft' : 'publish');
+  });
+
+  test('updating the plugin protects dates an earlier version left open', async ({ page }) => {
+    let ev = await repeating(page);
+    ev = await door(page, { do: 'upgrade', id: ev.id });
+    expect(ev.kids.every((k) => k.password === 'pw')).toBeTruthy();
+  });
+});
+
+test.describe('Dates staff remove', () => {
+  test('stay removed when the original is saved, until brought back', async ({ page }) => {
+    const ev = await createRepeatingEvent(page, `Smoke cancel ${Date.now()}`);
+    const gone = (await door(page, { do: 'look', id: ev.id })).kids[1];
+    await door(page, { do: 'trash', id: gone.id });
+
+    const save = async () => {
+      await page.goto(ev.editUrl);
+      await Promise.all([page.waitForURL(/post\.php\?post=\d+&action=edit/), page.click('#publish')]);
+      await expectClean(page);
+      return live(await door(page, { do: 'look', id: ev.id }));
+    };
+    // Twice: the first save must not forget what the second needs.
+    for (let i = 0; i < 2; i++) {
+      const kids = await save();
+      expect(kids).toHaveLength(2);
+      expect(kids.map((k) => k.date)).not.toContain(gone.date);
+    }
+
+    await page.goto(ev.editUrl);
+    await page.locator('[name="ccrec_skip[]"]').uncheck();
+    await Promise.all([page.waitForURL(/post\.php\?post=\d+&action=edit/), page.click('#publish')]);
+    expect(live(await door(page, { do: 'look', id: ev.id })).map((k) => k.date)).toContain(gone.date);
+    await deleteForGood(page, ev);
+  });
+
+  test('restoring one from the Trash makes it wanted again', async ({ page }) => {
+    let ev = await door(page, { do: 'make', title: 'Restore', start: `${day(3)} 18:00:00`, meta: { _ccrec_rule: { freq: 'weekly', ends: 'count', count: 3 } }, sync: true });
+    const id = ev.kids[0].id;
+    await door(page, { do: 'trash', id });
+    expect((await door(page, { do: 'look', id: ev.id })).rule.skip).toHaveLength(1);
+    await door(page, { do: 'untrash', id });
+    ev = await door(page, { do: 'post', id: ev.id, set: {} });
+    expect(ev.rule.skip).toHaveLength(0);
+    expect(live(ev)).toHaveLength(3);
+  });
+});
+
+test.describe('Migrating from Events Calendar Pro', () => {
+  const SCREEN = '/wp-admin/edit.php?post_type=tribe_events&page=ccrec-migrate';
+  const row = (page, title) => page.locator('table.widefat tbody > tr', { hasText: title });
+
+  const proEvent = (page, title, startDay, rule) =>
+    door(page, { do: 'make', title, start: `${day(startDay)} 18:00:00`, meta: { _EventRecurrence: rule } });
+
+  async function press(page, title, button) {
+    await page.goto(SCREEN);
+    // Roll back asks first and Migrate doesn't, so don't leave this listening for the next press.
+    const accept = (d) => d.accept();
+    page.on('dialog', accept);
+    await Promise.all([page.waitForURL(/ccrec_msg/), row(page, title).getByRole('button', { name: button }).click()]);
+    page.off('dialog', accept);
+    await expectClean(page);
+  }
+
+  test('a service that began years ago keeps its coming dates', async ({ page }) => {
+    // Without an end date: three years of weeks from today, however long ago it began.
+    const endless = `Endless ${Date.now()}`;
+    await proEvent(page, endless, -4 * 364, weekly({ 'end-type': 'Never' }));
+    await page.goto(SCREEN);
+    await expect(row(page, endless)).toContainText('No end date in Pro');
+    const promised = Number((await row(page, endless).innerText()).match(/(\d+) dates will be created/)[1]);
+    expect(promised).toBeGreaterThan(150);
+
+    // Migrated for real with an end date, because this test site makes events slowly.
+    const title = `Sunday ${Date.now()}`;
+    const { id } = await proEvent(page, title, -4 * 364 + 2, weekly({ 'end-type': 'On', end: day(18) }));
+    await press(page, title, 'Migrate');
+    await expect(page.locator('.notice-success')).toContainText('3 dates created');
+    const ev = await door(page, { do: 'look', id });
+    expect(ev.kids.map((k) => k.date.slice(0, 10))).toEqual([day(2), day(9), day(16)]);
+    expect(ev.pro_rule).toBe('');
+  });
+
+  test('keeps the Pro rule when there is nothing to create, or not all of it is', async ({ page }) => {
+    const over = `Over ${Date.now()}`;
+    await proEvent(page, over, -100, weekly({ 'end-type': 'After', 'end-count': 3 }));
+    await page.goto(SCREEN);
+    await expect(row(page, over)).toContainText('No upcoming dates');
+    await expect(row(page, over).getByRole('button')).toHaveCount(0);
+
+    const partial = `Partial ${Date.now()}`;
+    const { id } = await proEvent(page, partial, 2, weekly({ 'end-type': 'After', 'end-count': 6 }));
+    await page.goto(SCREEN);
+    await door(page, { do: 'fail', after: 2 });
+    try {
+      await Promise.all([page.waitForURL(/ccrec_msg/), row(page, partial).getByRole('button', { name: 'Migrate' }).click()]);
+    } finally {
+      await door(page, { do: 'fail', after: 9999 });
+    }
+    await expect(page.locator('.notice-error')).toContainText('Only 2 of 5 dates');
+    const ev = await door(page, { do: 'look', id });
+    expect(ev.kids).toHaveLength(0);
+    expect(ev.rule).toBe('');
+    expect(ev.pro_rule.rules).toHaveLength(1);
+  });
+
+  test("counts like Pro, and keeps Pro's skipped dates off the calendar", async ({ page }) => {
+    const title = `Counted ${Date.now()}`;
+    const { id } = await proEvent(page, title, 2, {
+      ...weekly({ 'end-type': 'After', 'end-count': 5 }),
+      exclusions: [{ type: 'Custom', custom: { type: 'Date', interval: 1, 'same-time': 'yes', date: { date: day(9) } } }],
+    });
+    await press(page, title, 'Migrate');
+    // Five in all: the event itself, one skipped, three more.
+    const ev = await door(page, { do: 'look', id });
+    expect(ev.kids.map((k) => k.date.slice(0, 10))).toEqual([day(16), day(23), day(30)]);
+  });
+
+  test("declines what it can't reproduce", async ({ page }) => {
+    const n = Date.now();
+    const custom = (c) => ({ rules: [{ type: 'Custom', custom: { type: 'Weekly', interval: 1, week: { day: [1, 2, 3, 4, 5, 6, 7] }, ...c }, 'end-type': 'Never' }] });
+    await proEvent(page, `Pattern ${n}`, 2, { ...weekly({ 'end-type': 'Never' }), exclusions: [{ type: 'Custom', custom: { type: 'Monthly', interval: 1, month: { number: 'First', day: '7' } } }] });
+    await proEvent(page, `Later ${n}`, 2, custom({ 'same-time': 'no', 'start-time': '8:00 pm', 'end-time': '9:00 pm', 'end-day': '0' }));
+    await proEvent(page, `Longer ${n}`, 2, custom({ 'same-time': 'no', 'start-time': '6:00 pm', 'end-time': '9:00 pm', 'end-day': '0' }));
+    // Pro also says "no" when the time it gives is the event's own.
+    await proEvent(page, `Sametime ${n}`, 2, custom({ 'same-time': 'no', 'start-time': '6:00 pm', 'end-time': '7:00 pm', 'end-day': '0' }));
+    await page.goto(SCREEN);
+    await expect(row(page, `Pattern ${n}`)).toContainText('Skips dates by a pattern');
+    await expect(row(page, `Later ${n}`)).toContainText('different time or length');
+    await expect(row(page, `Longer ${n}`)).toContainText('different time or length');
+    await expect(row(page, `Sametime ${n}`)).toContainText('Ready');
+  });
+
+  test('rolling back uses the Trash, keeps past dates, and needs Pro', async ({ page }) => {
+    const title = `Rollback ${Date.now()}`;
+    const { id } = await proEvent(page, title, 2, weekly({ 'end-type': 'After', 'end-count': 4 }));
+    await press(page, title, 'Migrate');
+    const before = await door(page, { do: 'look', id });
+    // Time passes: one of the dates is now behind us.
+    await door(page, { do: 'post', id: before.kids[0].id, set: { meta_input: { _ccrec_date: `${day(-5)} 18:00:00` } } });
+
+    await page.goto(SCREEN);
+    await expect(row(page, title).getByRole('button', { name: 'Roll back' })).toHaveCount(0);
+
+    await door(page, { do: 'pro', on: 1 });
+    try {
+      await press(page, title, 'Roll back');
+    } finally {
+      await door(page, { do: 'pro', on: 0 });
+    }
+    const after = await door(page, { do: 'look', id });
+    expect(after.kids.map((k) => k.status)).toEqual(['publish', 'trash', 'trash']);
+    expect(after.pro_rule.rules).toHaveLength(1);
+    expect(after.rule).toBe('');
+  });
+
+  test('points out events version 0.2.0 migrated badly', async ({ page }) => {
+    const title = `Old ${Date.now()}`;
+    await door(page, {
+      do: 'make', title, start: `${day(-4 * 364)} 18:00:00`,
+      meta: { _ccrec_migrated_from_ecp: weekly({ 'end-type': 'Never' }), _ccrec_rule: { freq: 'weekly', ends: 'count', count: 200 } },
+    });
+    await page.goto(SCREEN);
+    await expect(row(page, title)).toContainText('Pro had no end date here');
+  });
+});
