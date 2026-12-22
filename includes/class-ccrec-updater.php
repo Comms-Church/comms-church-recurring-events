@@ -57,7 +57,10 @@ class CCREC_Updater {
         $item->icons        = array();
         $item->banners      = array();
 
-        if ( version_compare( $remote_version, $this->version, '>' ) ) {
+        // The version on disk: during an update, the running code is still the old one.
+        $installed = $transient->checked[ $this->plugin_file ] ?? $this->version;
+
+        if ( version_compare( $remote_version, $installed, '>' ) ) {
             $zip_url = $this->get_zip_asset_url( $release );
             if ( ! $zip_url ) return $transient;
 
@@ -86,7 +89,7 @@ class CCREC_Updater {
         if ( ! $release ) return $result;
 
         $info               = new stdClass();
-        $info->name         = 'Comms.Church — Planning Center Registrations';
+        $info->name         = 'Comms.Church — Recurring Events';
         $info->slug         = $this->plugin_slug;
         $info->version      = $this->normalize_version( $release['tag_name'] );
         $info->author       = '<a href="https://comms.church">Comms.Church</a>';

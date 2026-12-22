@@ -3,7 +3,7 @@
  * Plugin Name:       Comms.Church — Recurring Events for The Events Calendar
  * Plugin URI:        https://github.com/Comms-Church/comms-church-recurring-events
  * Description:       Repeating events for the free version of The Events Calendar. Set a repeat pattern on any event and this generates the individual dates as real events — no Events Calendar Pro licence required.
- * Version:           0.3.0
+ * Version:           0.3.1
  * Author:            Comms.Church
  * Author URI:        https://comms.church
  * License:           GPL-2.0+
@@ -23,7 +23,7 @@ if ( version_compare( PHP_VERSION, '7.4', '<' ) ) {
     return;
 }
 
-define( 'CCREC_VERSION', '0.3.0' );
+define( 'CCREC_VERSION', '0.3.1' );
 define( 'CCREC_FILE', __FILE__ );
 define( 'CCREC_DIR', plugin_dir_path( __FILE__ ) );
 define( 'CCREC_URL', plugin_dir_url( __FILE__ ) );
@@ -47,15 +47,17 @@ add_action( 'plugins_loaded', function () {
 
     require_once CCREC_DIR . 'includes/class-ccrec-generator.php';
     require_once CCREC_DIR . 'includes/class-ccrec-ecp-migrator.php';
+
+    /* Always on: WordPress also looks for updates, and installs automatic ones, in the background, outside WP Admin. */
+    require_once CCREC_DIR . 'includes/class-ccrec-updater.php';
+    new CCREC_Updater( CCREC_FILE, CCREC_VERSION );
+
     if ( is_admin() ) {
         require_once CCREC_DIR . 'includes/class-ccrec-metabox.php';
         new CCREC_Metabox();
 
         /* The migration screen only earns its menu slot when there is something to
            migrate — a church that never used Pro shouldn't see it at all. */
-        require_once CCREC_DIR . 'includes/class-ccrec-updater.php';
-        new CCREC_Updater( CCREC_FILE, CCREC_VERSION );
-
         require_once CCREC_DIR . 'includes/class-ccrec-migrate-screen.php';
         if ( CCREC_ECP_Migrator::find_candidates() ) {
             new CCREC_Migrate_Screen();
